@@ -50,12 +50,20 @@ const { FFmpeg } = FFmpegWASM;
 const { fetchFile } = FFmpegUtil;
 const ffmpeg = new FFmpeg();
 
+const FFMPEG_VERSION = '0.12.10';
+const CORE_VERSION = '0.12.6';
+
 const log = document.getElementById('log');
 let lastLogBuffer = '';
-ffmpeg.on('log', ({message}) => {
-  lastLogBuffer += message + '\n';
+function logLine(message) {
   log.textContent += message + '\n';
   log.scrollTop = log.scrollHeight;
+}
+ffmpeg.on('log', ({message}) => {
+  // ffmpeg.reset() prints this after every successful run
+  if (message === 'Aborted()') return;
+  lastLogBuffer += message + '\n';
+  logLine(message);
 });
 
 const fileInput = document.getElementById('file');
@@ -69,14 +77,44 @@ const fpsLabel  = document.getElementById('fpsLabel');
 
 let currentFile = null;
 let fps = 30; // fallback until detected
+let hasAudio = true;
+
+function errText(err) {
+  if (err == null) return 'unknown error';
+  if (typeof err === 'string') return err;
+  return err.message || String(err);
+}
+
+async function blobFrom(url, type, label) {
+  logLine(label);
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('could not download ' + label + ' (' + res.status + ')');
+  return URL.createObjectURL(new Blob([await res.arrayBuffer()], { type }));
+}
 
 async function loadFFmpeg(){
-  if(ffmpeg.loaded) return;
-  const baseURL = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd';
-  await ffmpeg.load({
-    coreURL: await FFmpegUtil.toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
-    wasmURL: await FFmpegUtil.toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
-  });
+  if (ffmpeg.loaded) return;
+  if (location.protocol === 'file:') {
+    throw new Error('Open this page over http. Chrome blocks the encoder when you open the file directly. In this folder run: python3 -m http.server');
+  }
+  // The UMD build's default worker lives on unpkg, and Chrome refuses that
+  // cross-origin classic worker. Fetch the module worker and core into blob
+  // URLs so they run on this page's origin.
+  const baseFfmpeg = `https://unpkg.com/@ffmpeg/ffmpeg@${FFMPEG_VERSION}/dist/esm`;
+  const baseCore = `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/esm`;
+  const constURL = await blobFrom(`${baseFfmpeg}/const.js`, 'text/javascript', 'loading encoder...');
+  const errorsURL = await blobFrom(`${baseFfmpeg}/errors.js`, 'text/javascript', 'loading encoder runtime...');
+  const workerRes = await fetch(`${baseFfmpeg}/worker.js`);
+  if (!workerRes.ok) throw new Error('could not download ffmpeg worker (' + workerRes.status + ')');
+  const workerCode = (await workerRes.text())
+    .replaceAll('from "./const.js"', `from "${constURL}"`)
+    .replaceAll("from './const.js'", `from "${constURL}"`)
+    .replaceAll('from "./errors.js"', `from "${errorsURL}"`)
+    .replaceAll("from './errors.js'", `from "${errorsURL}"`);
+  const classWorkerURL = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
+  const coreURL = await blobFrom(`${baseCore}/ffmpeg-core.js`, 'text/javascript', 'loading ffmpeg core...');
+  const wasmURL = await blobFrom(`${baseCore}/ffmpeg-core.wasm`, 'application/wasm', 'loading ffmpeg (about 31 MB, first time only)...');
+  await ffmpeg.load({ classWorkerURL, coreURL, wasmURL });
 }
 
 async function detectFPS(file){
@@ -87,9 +125,10 @@ async function detectFPS(file){
     lastLogBuffer = '';
     try { await ffmpeg.exec(['-i', name]); } catch(e) { /* always "fails", that's fine */ }
     const m = lastLogBuffer.match(/(\d+(?:\.\d+)?)\s*fps/);
-    if(m) fps = parseFloat(m[1]);
+    if (m) fps = parseFloat(m[1]);
+    hasAudio = /Audio:/.test(lastLogBuffer);
   } catch(e) {
-    log.textContent += 'fps detection failed, defaulting to 30\n';
+    logLine('fps detection failed, defaulting to 30 (' + errText(e) + ')');
   }
   fpsLabel.textContent = fps.toFixed(2);
   refreshDisplays();
@@ -116,8 +155,9 @@ function refreshDisplays(){
 
 fileInput.onchange = async (e) => {
   currentFile = e.target.files[0];
+  if (!currentFile) return;
   preview.src = URL.createObjectURL(currentFile);
-  log.textContent += 'detecting frame rate...\n';
+  logLine('detecting frame rate...');
   await detectFPS(currentFile);
 };
 
@@ -157,37 +197,60 @@ document.getElementById('trimBtn').onclick = async () => {
   if(!(end > start)){ alert('end must be greater than start'); return; }
 
   try {
-    log.textContent += 'loading ffmpeg...\n';
+    logLine('loading ffmpeg...');
     await loadFFmpeg();
 
     const inName = 'input' + (currentFile.name.match(/\.\w+$/)?.[0] || '.mp4');
     await ffmpeg.writeFile(inName, await fetchFile(currentFile));
+    try { await ffmpeg.deleteFile('output.mp4'); } catch (e) { /* no previous output */ }
 
-    log.textContent += 'trimming...\n';
-    await ffmpeg.exec([
+    logLine('trimming...');
+    const args = [
+      '-y',
       '-ss', String(start),
-      '-to', String(end),
       '-i', inName,
+      '-t', String(end - start),
+      '-map', '0:v:0',
+      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1',
       '-c:v', 'libx264',
       '-preset', 'veryfast',
       '-crf', '20',
-      '-c:a', 'aac',
+      '-pix_fmt', 'yuv420p',
       '-movflags', '+faststart',
-      'output.mp4'
-    ]);
+    ];
+    if (hasAudio) {
+      args.push('-map', '0:a:0?', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000');
+    } else {
+      args.push('-an');
+    }
+    args.push('output.mp4');
+
+    const code = await ffmpeg.exec(args);
+    if (code !== 0) throw new Error('ffmpeg failed (exit ' + code + ')');
 
     const data = await ffmpeg.readFile('output.mp4');
-    const blob = new Blob([data.buffer], {type:'video/mp4'});
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const blob = new Blob([bytes], {type:'video/mp4'});
     const url = URL.createObjectURL(blob);
     const a = document.getElementById('download');
+    if (a.href.startsWith('blob:')) URL.revokeObjectURL(a.href);
     a.href = url;
+    const base = (currentFile.name.replace(/\.[^.]+$/, '') || 'trimmed');
+    a.download = base + '-trimmed.mp4';
     a.style.display = 'inline-block';
     a.textContent = `Download (${(blob.size/1024/1024).toFixed(2)} MB)`;
-    log.textContent += 'done.\n';
+    logLine('done.');
+    if (blob.size > 10 * 1024 * 1024) {
+      logLine('over 10 MB: Discord rejects this for accounts without Nitro (Nitro limit is 50 MB).');
+    }
   } catch (err) {
-    log.textContent += 'ERROR: ' + err.message + '\n';
+    logLine('ERROR: ' + errText(err));
   }
 };
+
+if (location.protocol === 'file:') {
+  logLine('Open this page over http. Chrome blocks the encoder when you open the file directly. In this folder run: python3 -m http.server');
+}
 </script>
 </body>
 </html>

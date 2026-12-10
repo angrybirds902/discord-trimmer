@@ -1,0 +1,9 @@
+{
+  "name": "discord-trimmer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/encode-plan.test.js",
+    "test:browser": "node test/browser.mjs"
+  }
+}

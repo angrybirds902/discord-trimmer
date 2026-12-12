@@ -17,11 +17,16 @@ import {
   interpretProgress,
   encoderThreads,
   orientedSize,
+  mediaFactsForNewFile,
+  canCopyIntoMemory,
+  FFMPEG_SHA256,
+  FFMPEG_VERSION,
+  CORE_VERSION,
+  sha256HexSync,
 } from './encode-plan.js';
 
-const FFMPEG_VERSION = '0.12.10';
-const CORE_VERSION = '0.12.6';
 const STORE = 'discord-trim-settings-v1';
+const FETCH_IDLE_MS = 20_000;
 
 const $ = (id) => document.getElementById(id);
 const drop = $('drop');
@@ -111,44 +116,96 @@ function urlsFor(pkgPath) {
 
 const fileCache = new Map();
 
+function startIdleAttempt(parent, idleMs) {
+  const ctrl = new AbortController();
+  let timer = 0;
+  const bump = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => ctrl.abort(), idleMs);
+  };
+  const onParent = () => ctrl.abort();
+  if (parent) {
+    if (parent.aborted) ctrl.abort();
+    else parent.addEventListener('abort', onParent);
+  }
+  bump();
+  return {
+    signal: ctrl.signal,
+    bump,
+    stop() {
+      clearTimeout(timer);
+      if (parent) parent.removeEventListener('abort', onParent);
+    },
+  };
+}
+
+async function sha256Hex(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (globalThis.crypto && crypto.subtle) {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch { /* fall back to the pure function */ }
+  }
+  return sha256HexSync(bytes);
+}
+
+function assertCanCopy(file) {
+  if (!canCopyIntoMemory(file.size)) {
+    throw new Error('This file is too large to copy into memory. The browser could not read it directly.');
+  }
+}
+
 async function fetchBytes(pkgPath, onProgress) {
   if (fileCache.has(pkgPath)) {
     if (onProgress) onProgress(1);
     return fileCache.get(pkgPath);
   }
+  const expected = FFMPEG_SHA256[pkgPath];
+  if (!expected) throw new Error('No integrity hash for ' + pkgPath);
   let lastErr = null;
   for (const url of urlsFor(pkgPath)) {
     if (state.cancel) throw new Error('cancelled');
+    const attempt = startIdleAttempt(netCtrl.signal, FETCH_IDLE_MS);
+    let reader = null;
     try {
-      const res = await fetch(url, { signal: netCtrl.signal });
+      const res = await fetch(url, { signal: attempt.signal });
+      attempt.bump();
       if (!res.ok) throw new Error(res.status + ' ' + url);
       const len = Number(res.headers.get('Content-Length')) || 0;
-      const reader = res.body && res.body.getReader();
+      reader = res.body && res.body.getReader();
+      let bytes;
       if (!reader) {
-        const buf = await res.arrayBuffer();
-        fileCache.set(pkgPath, buf);
-        return buf;
+        bytes = new Uint8Array(await res.arrayBuffer());
+        attempt.bump();
+      } else {
+        const chunks = [];
+        let got = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          attempt.bump();
+          if (done) break;
+          chunks.push(value);
+          got += value.byteLength;
+          if (onProgress && len) onProgress(got / len);
+        }
+        bytes = new Uint8Array(got);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
       }
-      const chunks = [];
-      let got = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        got += value.byteLength;
-        if (onProgress && len) onProgress(got / len);
-      }
-      const out = new Uint8Array(got);
-      let offset = 0;
-      for (const chunk of chunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      fileCache.set(pkgPath, out.buffer);
-      return out.buffer;
+      const hash = await sha256Hex(bytes);
+      if (hash !== expected) throw new Error('integrity check failed for ' + url);
+      fileCache.set(pkgPath, bytes.buffer);
+      return bytes.buffer;
     } catch (err) {
-      if (state.cancel || err.name === 'AbortError') throw err;
+      try { reader && reader.cancel(); } catch { /* already closed */ }
+      if (state.cancel || netCtrl.signal.aborted) throw err;
       lastErr = err;
+    } finally {
+      attempt.stop();
     }
   }
   throw new Error('Could not download ' + pkgPath + ' (' + errText(lastErr) + ')');
@@ -325,6 +382,7 @@ async function openInput(file) {
   }
   try { await ffmpeg.unmount('/in'); } catch { /* not mounted */ }
   try { await ffmpeg.deleteDir('/in'); } catch { /* not created */ }
+  assertCanCopy(file);
   const data = new Uint8Array(await file.arrayBuffer());
   await ffmpeg.writeFile(inputName, data);
   inputState = { kind: 'mem', path: inputName };
@@ -349,6 +407,7 @@ async function probeFile(file) {
 
 async function copyInput(file) {
   await cleanupInput();
+  assertCanCopy(file);
   const inputName = 'source' + extOf(file.name);
   const data = new Uint8Array(await file.arrayBuffer());
   await ffmpeg.writeFile(inputName, data);
@@ -504,6 +563,11 @@ async function useFile(file) {
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
   state.file = file;
   state.fileOk = false;
+  const fresh = mediaFactsForNewFile();
+  state.rotation = fresh.rotation;
+  state.hasAudio = fresh.hasAudio;
+  state.fps = fresh.fps;
+  state.fpsKnown = fresh.fpsKnown;
   state.previewUrl = URL.createObjectURL(file);
   preview.hidden = false;
   preview.src = state.previewUrl;

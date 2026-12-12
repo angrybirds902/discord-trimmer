@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { streamStillRotated } from '../encode-plan.js';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const WWW = '/tmp/trim-www';
@@ -387,9 +388,14 @@ async function main() {
       check('odd has no audio', !audio);
     }
 
+    const srcInfo = await probe(path.join(FIX, 'rot.mp4'));
+    const srcVideo = srcInfo.streams.find((s) => s.codec_type === 'video');
+    check('rotated fixture has a display matrix', streamStillRotated(srcVideo), JSON.stringify(srcVideo && srcVideo.side_data_list));
+
     loaded = await loadFile(page, path.join(FIX, 'rot.mp4'));
     meta = JSON.parse(loaded);
     check('rotated preview is portrait', /240×320|240x320/.test(meta.info), meta.info);
+    await page.shot('/opt/cursor/artifacts/trim-rotated-source.png');
     status = await exportRange(page, { start: 0, end: 1, size: 'quality' });
     check('rotated export', status.startsWith('Done'), status);
     if (status.startsWith('Done')) {
@@ -398,8 +404,25 @@ async function main() {
       const info = await probe(dest);
       const video = info.streams.find((s) => s.codec_type === 'video');
       const tags = JSON.stringify(video.tags || {}) + JSON.stringify(video.side_data_list || []);
+      console.log('rotated export', video.width + 'x' + video.height, tags);
       check('rotation baked in', video.width === 240 && video.height === 320, video.width + 'x' + video.height + ' ' + tags);
-      check('no leftover rotate tag', !/rotate/.test(tags), tags);
+      check('display matrix cleared', !streamStillRotated(video), tags);
+      mkdirSync('/opt/cursor/artifacts', { recursive: true });
+      writeFileSync('/opt/cursor/artifacts/rotated-ffprobe.json', JSON.stringify({
+        width: video.width,
+        height: video.height,
+        tags: video.tags || {},
+        side_data_list: video.side_data_list || [],
+      }, null, 2));
+      const played = await page.eval(`new Promise((resolve) => {
+        const v = document.getElementById('outPreview');
+        const done = () => resolve(v.videoWidth + 'x' + v.videoHeight);
+        if (v.readyState >= 1 && v.videoWidth) return done();
+        v.onloadedmetadata = done;
+        v.onerror = () => resolve('error');
+      })`, true);
+      check('rotated playback stays portrait', played === '240x320', played);
+      await page.shot('/opt/cursor/artifacts/trim-rotated.png');
     }
 
     loaded = await loadFile(page, path.join(FIX, 'ntsc.mp4'));

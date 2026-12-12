@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   planEncode,
   buildArgs,
@@ -21,6 +22,14 @@ import {
   encoderThreads,
   evenFloor,
   DISCORD_PRESETS,
+  mediaFactsForNewFile,
+  canCopyIntoMemory,
+  MEM_COPY_LIMIT,
+  streamStillRotated,
+  sha256HexSync,
+  FFMPEG_SHA256,
+  FFMPEG_VERSION,
+  CORE_VERSION,
 } from '../encode-plan.js';
 
 const PROBE = `
@@ -243,7 +252,7 @@ test('mp4 sniff and even rounding', () => {
   assert.equal(evenFloor(Number.NaN), 2);
 });
 
-test('sideways video is turned upright in the filter, not left to the player', () => {
+test('sideways video is turned upright once, by ffmpeg autorotate', () => {
   assert.equal(rotationFilter(90), 'transpose=2');
   assert.equal(rotationFilter(-90), 'transpose=1');
   assert.equal(rotationFilter(270), 'transpose=1');
@@ -252,8 +261,56 @@ test('sideways video is turned upright in the filter, not left to the player', (
   assert.deepEqual(orientedSize(320, 240, 90), { width: 240, height: 320 });
   const plan = planEncode({ duration: 1, width: 240, height: 320, fps: 30, hasAudio: false, maxBytes: null, rotation: 90 });
   const args = buildArgs({ inputPath: 'in.mp4', start: 0, duration: 1, plan, threads: 1 });
-  assert.ok(args.includes('-noautorotate'));
-  assert.match(args[args.indexOf('-vf') + 1], /^transpose=2,/);
+  assert.equal(args.includes('-noautorotate'), false);
+  const vf = args[args.indexOf('-vf') + 1];
+  assert.equal(vf.includes('transpose'), false);
+  assert.equal(vf.includes('hflip'), false);
+  assert.match(vf, /min\(240,iw\)/);
+  assert.match(vf, /min\(320,ih\)/);
+});
+
+test('a display matrix named rotation is still a leftover turn', () => {
+  const stream = { side_data_list: [{ side_data_type: 'Display Matrix', rotation: 90 }] };
+  const dumped = JSON.stringify(stream.side_data_list);
+  assert.equal(/rotate/.test(dumped), false);
+  assert.equal(streamStillRotated(stream), true);
+  assert.equal(streamStillRotated({ side_data_list: [{ rotation: 0 }] }), false);
+  assert.equal(streamStillRotated({ side_data_list: [{ rotation: -90 }] }), true);
+  assert.equal(streamStillRotated({ tags: { rotate: '90' } }), true);
+  assert.equal(streamStillRotated({ tags: { rotate: '0' } }), false);
+  assert.equal(streamStillRotated({}), false);
+  assert.equal(streamStillRotated(null), false);
+});
+
+test('a new file does not keep the previous rotation or audio flag', () => {
+  assert.deepEqual(mediaFactsForNewFile(), { rotation: 0, hasAudio: true, fps: 30, fpsKnown: false });
+});
+
+test('copying a file into memory stops above 400 MB', () => {
+  assert.equal(MEM_COPY_LIMIT, 400 * 1024 * 1024);
+  assert.equal(canCopyIntoMemory(MEM_COPY_LIMIT), true);
+  assert.equal(canCopyIntoMemory(MEM_COPY_LIMIT + 1), false);
+  assert.equal(canCopyIntoMemory(0), true);
+  assert.equal(canCopyIntoMemory(Number.NaN), false);
+});
+
+test('sha256 matches the standard digest, and every encoder file has one', () => {
+  assert.equal(sha256HexSync(new Uint8Array()), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  assert.equal(sha256HexSync(new TextEncoder().encode('abc')), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  for (const size of [1, 55, 56, 63, 64, 200, 1000]) {
+    const buf = new Uint8Array(size);
+    for (let i = 0; i < size; i += 1) buf[i] = (i * 17 + 3) & 255;
+    assert.equal(sha256HexSync(buf), createHash('sha256').update(buf).digest('hex'));
+  }
+  const keys = Object.keys(FFMPEG_SHA256);
+  assert.equal(keys.length, 9);
+  for (const key of keys) {
+    assert.match(key, new RegExp(`@(?:${FFMPEG_VERSION}|${CORE_VERSION})/`));
+    assert.match(FFMPEG_SHA256[key], /^[a-f0-9]{64}$/);
+  }
+  assert.ok(keys.some((key) => key.includes(`@ffmpeg/ffmpeg@${FFMPEG_VERSION}/dist/umd/ffmpeg.js`)));
+  assert.ok(keys.some((key) => key.includes(`@ffmpeg/core@${CORE_VERSION}/dist/esm/ffmpeg-core.wasm`)));
+  assert.ok(keys.some((key) => key.includes(`@ffmpeg/core-mt@${CORE_VERSION}/dist/esm/ffmpeg-core.wasm`)));
 });
 
 test('preset bytes match the labels people pick', () => {

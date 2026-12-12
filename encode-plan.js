@@ -168,6 +168,9 @@ export function orientedSize(width, height, rotation) {
 }
 
 // Matches ffmpeg's autorotate for a displaymatrix angle. transpose=1 is clockwise.
+// Export leaves autorotate on, so this filter is not added to the command.
+// ffmpeg applies the turn once and clears the display matrix. Adding the
+// same turn here would spin the picture a second time.
 export function rotationFilter(degrees) {
   const d = normalizeRotation(degrees);
   if (d === 90) return 'transpose=2';
@@ -177,9 +180,9 @@ export function rotationFilter(degrees) {
 }
 
 export function videoFilter(plan) {
-  const spin = rotationFilter(plan.rotation);
-  const scale = `scale='min(${plan.width},iw)':'min(${plan.height},ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1`;
-  return spin ? `${spin},${scale}` : scale;
+  // Width and height are the upright display size. Autorotate runs before
+  // this filter, so the frames are already upright when scale sees them.
+  return `scale='min(${plan.width},iw)':'min(${plan.height},ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setsar=1`;
 }
 
 function sec(n) {
@@ -193,13 +196,14 @@ export function encoderThreads(multiThread, cores) {
 }
 
 export function buildArgs({ inputPath, start, duration, plan, threads, outputPath = 'output.mp4' }) {
+  // Autorotate stays on. It bakes a phone's display matrix into the pixels
+  // and writes a zero rotation, so a player does not turn the picture again.
   const args = [
     '-y',
     '-nostdin',
     '-hide_banner',
     '-loglevel', 'error',
     '-ss', sec(start),
-    '-noautorotate',
     '-i', inputPath,
     '-t', sec(duration),
     '-map', '0:V:0',
@@ -395,6 +399,138 @@ export function extOf(name) {
 export function looksLikeMp4(bytes) {
   if (!bytes || bytes.length < 12) return false;
   return bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+}
+
+// Facts for a file that was just chosen, before its own probe finishes.
+// A failed probe must not keep the previous file's rotation or audio flag.
+export function mediaFactsForNewFile() {
+  return { rotation: 0, hasAudio: true, fps: 30, fpsKnown: false };
+}
+
+// Copying a file into the encoder doubles it in memory. Above this size the
+// page refuses that fallback. Reading through a direct mount is unchanged.
+export const MEM_COPY_LIMIT = 400 * 1024 * 1024;
+
+export function canCopyIntoMemory(bytes, limit = MEM_COPY_LIMIT) {
+  return Number.isFinite(bytes) && bytes >= 0 && bytes <= limit;
+}
+
+function angleTurns(degrees) {
+  if (typeof degrees === 'string' && degrees.trim() === '') return false;
+  const n = Number(degrees);
+  if (!Number.isFinite(n)) return false;
+  const d = ((n % 360) + 360) % 360;
+  return d > 0.5 && d < 359.5;
+}
+
+// True when a player would turn the picture again. ffprobe names the field
+// "rotation", which does not contain the word "rotate".
+export function streamStillRotated(stream) {
+  if (!stream) return false;
+  const angles = [];
+  for (const side of stream.side_data_list || []) {
+    if (side && side.rotation != null) angles.push(side.rotation);
+  }
+  const tags = stream.tags || {};
+  if (tags.rotate != null) angles.push(tags.rotate);
+  if (tags.rotation != null) angles.push(tags.rotation);
+  return angles.some(angleTurns);
+}
+
+export const FFMPEG_VERSION = '0.12.10';
+export const CORE_VERSION = '0.12.6';
+
+// SHA-256 of the files in the npm tarballs for the versions above.
+// unpkg and jsDelivr both serve those bytes. A different file is rejected.
+export const FFMPEG_SHA256 = {
+  '@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js': 'a4c09a1997ac582a735fc21e20f9913df4af6dde4ebb373f1d714a4b6e7616f1',
+  '@ffmpeg/ffmpeg@0.12.10/dist/esm/const.js': 'e16b2532be2545bc9537dfbd3db834447462ad90aa201e4c5ca238fdc7a9df95',
+  '@ffmpeg/ffmpeg@0.12.10/dist/esm/errors.js': '619310d7ef5fe5fefa0a31927db862b7c291713cfef4d71753fa8aafd18f4db6',
+  '@ffmpeg/ffmpeg@0.12.10/dist/esm/worker.js': 'b35bf79766eb53547655c5142ab90b50134f0b6de56ab5cdb2ae73d1e8aeaca5',
+  '@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.js': 'c972f5abeafcd5f3949e54edfbdc74a9badb27025809feb1945d468ffbcfb7f1',
+  '@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.wasm': '2390efa7fb66e7e42dbae15427571a5ffc96b829480904c30f471f0a78967f61',
+  '@ffmpeg/core-mt@0.12.6/dist/esm/ffmpeg-core.js': '57b96c0f87548fbe6b43d50618cd18206ccd98dfa97c0caa3eaf8af53ab68af0',
+  '@ffmpeg/core-mt@0.12.6/dist/esm/ffmpeg-core.wasm': '6a6863fa9f08ee79c47363547421e12a90624b9bbbd8c10ebf7d5967cab14649',
+  '@ffmpeg/core-mt@0.12.6/dist/esm/ffmpeg-core.worker.js': 'dcf69439966525662b52d638253615af23d09677ad135e674d1a9989169ded89',
+};
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr(x, n) {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+
+export function sha256HexSync(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const bitLen = bytes.length * 8;
+  const total = Math.ceil((bitLen + 1 + 64) / 512) * 64;
+  const buf = new Uint8Array(total);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(total - 8, Math.floor(bitLen / 0x100000000));
+  view.setUint32(total - 4, bitLen >>> 0);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let i = 0; i < total; i += 64) {
+    for (let t = 0; t < 16; t += 1) w[t] = view.getUint32(i + t * 4);
+    for (let t = 16; t < 64; t += 1) {
+      const s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+      const s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let t = 0; t < 64; t += 1) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + SHA256_K[t] + w[t]) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((n) => n.toString(16).padStart(8, '0')).join('');
 }
 
 export function interpretProgress(progress, duration) {

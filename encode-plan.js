@@ -192,7 +192,17 @@ function sec(n) {
 export function encoderThreads(multiThread, cores) {
   if (!multiThread) return 1;
   const n = Number(cores) || 1;
-  return Math.max(1, Math.min(8, Math.floor(n)));
+  // Leave the wasm control thread free. Asking libx264 for every core can
+  // stall the multi-thread build, so the page caps the encoder at 4.
+  const room = Math.max(1, Math.floor(n) - 1);
+  return Math.max(1, Math.min(4, room));
+}
+
+export function encodePace(changedAt, now, { warnAfter = 12000, retryAfter = 22000 } = {}) {
+  const waited = Number(now) - Number(changedAt);
+  if (!Number.isFinite(waited) || waited < warnAfter) return 'ok';
+  if (waited >= retryAfter) return 'retry';
+  return 'warn';
 }
 
 export function buildArgs({ inputPath, start, duration, plan, threads, outputPath = 'output.mp4' }) {
@@ -214,6 +224,7 @@ export function buildArgs({ inputPath, start, duration, plan, threads, outputPat
     '-pix_fmt', 'yuv420p',
     '-threads', String(threads || 1),
   ];
+  if ((threads || 1) > 1) args.push('-x264-params', 'sliced-threads=0');
   if (plan.mode === 'crf') {
     args.push('-crf', String(plan.crf));
   } else {
@@ -343,6 +354,29 @@ export function formatClock(seconds) {
   const tail = `${pad(sec)}.${String(showMs).padStart(3, '0')}`;
   if (hr > 0) return `${hr}:${pad(min)}:${tail}`;
   return `${min}:${tail}`;
+}
+
+export function formatPlainTime(seconds) {
+  let s = Number(seconds);
+  if (!Number.isFinite(s) || s < 0) s = 0;
+  const tenthsTotal = Math.round(s * 10);
+  const tenth = tenthsTotal % 10;
+  let whole = Math.floor(tenthsTotal / 10);
+  const sec = whole % 60;
+  whole = Math.floor(whole / 60);
+  const min = whole % 60;
+  const hr = Math.floor(whole / 60);
+  const pad = (n) => String(n).padStart(2, '0');
+  const tail = `${pad(sec)}.${tenth}`;
+  if (hr > 0) return `${hr}:${pad(min)}:${tail}`;
+  return `${min}:${tail}`;
+}
+
+export function formatFrameNote(seconds, fps) {
+  let s = Number(seconds);
+  if (!Number.isFinite(s) || s < 0) s = 0;
+  const rate = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  return `frame ${Math.round(s * rate)}`;
 }
 
 export function formatTimecode(seconds, fps) {

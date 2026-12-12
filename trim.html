@@ -56,6 +56,7 @@ label.pick {
   padding: 8px 12px;
   cursor: pointer;
 }
+label.pick.quiet { background: #4e5058; }
 #file {
   position: absolute;
   width: 1px;
@@ -102,24 +103,33 @@ video { width: 100%; max-height: 480px; background: #000; border-radius: 4px; di
   touch-action: none;
   user-select: none;
 }
-.track, .sel { position: absolute; top: 18px; height: 12px; border-radius: 6px; }
-.track { left: 0; right: 0; background: #1e1f22; }
-.sel { background: #5865f2; z-index: 1; }
-.playhead { position: absolute; top: 10px; width: 2px; height: 28px; background: #fff; z-index: 2; }
+.track, .sel { position: absolute; border-radius: 6px; }
+.track { left: 0; right: 0; top: 20px; height: 16px; background: #1e1f22; }
+.sel { top: 16px; height: 24px; background: rgba(88, 101, 242, 0.55); box-shadow: inset 0 0 0 2px #5865f2; z-index: 1; }
+.playhead { position: absolute; top: 12px; width: 2px; height: 32px; background: #fff; z-index: 2; }
 .handle {
   position: absolute;
-  top: 8px;
-  width: 18px;
+  top: 10px;
+  width: auto;
+  min-width: 52px;
+  min-height: 32px;
   height: 32px;
-  margin-left: -9px;
-  padding: 0;
+  margin-left: 0;
+  padding: 0 8px;
   background: #f2f3f5;
+  color: #1e1f22;
+  font-size: 12px;
+  font-weight: 700;
   border-radius: 4px;
   cursor: ew-resize;
   z-index: 3;
 }
+#handleEnd { transform: translateX(-100%); }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
-.fmt { font-family: ui-monospace, monospace; color: #c9cdfb; min-width: 220px; }
+.fmt { font-family: ui-monospace, monospace; min-width: 0; }
+.readout { display: inline-flex; align-items: baseline; gap: 6px; }
+.time { font-weight: 650; color: #f2f3f5; }
+.frame { color: #b5bac1; font-size: 12px; font-weight: 400; }
 .export {
   background: #2b2d31;
   border-radius: 8px;
@@ -127,11 +137,24 @@ video { width: 100%; max-height: 480px; background: #000; border-radius: 4px; di
   margin-top: 16px;
 }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#trimBtn { min-height: 44px; padding: 10px 18px; font-weight: 650; }
 progress { width: 100%; height: 10px; margin-top: 10px; accent-color: #5865f2; }
 #status { min-height: 1.4em; margin: 8px 0 0; }
 #status[data-kind="bad"] { color: #ffd1d1; }
 #result { margin-top: 12px; }
-#result a { color: #c9cdfb; }
+a.download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #5865f2;
+  color: #fff;
+  text-decoration: none;
+  border-radius: 4px;
+  min-height: 44px;
+  padding: 10px 18px;
+  margin-top: 10px;
+  font-weight: 650;
+}
 #resultNote[data-over="true"] { color: #faa81a; }
 details { margin-top: 16px; }
 pre {
@@ -146,12 +169,67 @@ pre {
 }
 .foot, .keys { font-size: 13px; }
 .check { margin: 8px 0; }
+.shortcuts { margin-top: 16px; }
+.shortcuts summary {
+  list-style: none;
+  cursor: pointer;
+  width: fit-content;
+  background: #4e5058;
+  color: #fff;
+  border-radius: 4px;
+  min-height: 36px;
+  padding: 8px 12px;
+}
+.shortcuts summary::-webkit-details-marker { display: none; }
+@media (max-width: 700px), (max-height: 520px) {
+  body { padding: 16px 12px 128px; font-size: 16px; }
+  h1 { font-size: 20px; }
+  .sub { margin-bottom: 10px; }
+  button, label.pick, .shortcuts summary, input, select { min-height: 44px; font-size: 16px; }
+  .edge { flex-wrap: nowrap; gap: 4px; }
+  .edge input[type="number"] { width: 4.5em; padding: 6px 4px; }
+  .edge button { min-width: 44px; padding: 8px 10px; }
+  .edge .long { display: none; }
+  .edge .readout { flex-direction: column; align-items: flex-start; gap: 0; }
+  .time { font-size: 16px; }
+  .frame { font-size: 13px; }
+  #info { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  video { max-height: 38vh; }
+  .timeline { height: 72px; margin: 10px 0 12px; }
+  .track { top: 28px; height: 20px; }
+  .sel { top: 24px; height: 28px; }
+  .playhead { top: 18px; height: 40px; }
+  .handle { top: 14px; min-width: 72px; min-height: 44px; height: 44px; font-size: 15px; touch-action: none; }
+  .actions, #trimBtn, #cancelBtn, a.download { width: 100%; }
+  .dock {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 6;
+    background: #2b2d31;
+    border-top: 1px solid #4e5058;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  }
+  .shortcuts summary { display: inline-flex; align-items: center; }
+  .shortcuts:not([open]) .keys { display: none; }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  body { padding: 10px 12px 108px; }
+  .drop { min-height: 0; padding: 8px; }
+  video { max-height: 32vh; }
+  .export { margin-top: 8px; padding: 10px; }
+}
+@media (min-width: 701px) and (min-height: 521px) {
+  .shortcuts summary { display: none; }
+  .shortcuts .keys { display: block; }
+}
 </style>
 </head>
 <body>
 <h1>Discord Trim</h1>
 <p class="sub">Cut a clip and export an mp4 Discord can play.</p>
-<p id="fileBanner" class="banner" hidden>Chrome blocks the encoder when this file is opened from disk. In this folder run <strong>python3 serve.py</strong> and open the URL it prints. <strong>python3 -m http.server</strong> also works, with the slower encoder.</p>
+<p id="fileBanner" class="banner" hidden>This page was opened as a file, so export will not run. Open it from a web address instead.</p>
 
 <div id="drop" class="drop">
   <div class="empty">
@@ -160,32 +238,34 @@ pre {
   </div>
   <input id="file" type="file" accept="video/*,.mkv,.webm,.mov,.mp4,.m4v,.avi,.mpeg,.mpg,.wmv,.flv,.3gp,.ogv">
   <video id="preview" hidden controls playsinline></video>
-  <p class="change"><label class="pick" for="file">Choose a different video</label></p>
+  <p class="change"><label class="pick quiet" for="file">Choose a different video</label></p>
 </div>
+
+<div id="editor" hidden>
 <p id="info"></p>
-<p id="live">Playhead: <span id="liveFmt">--</span></p>
+<p id="live">Playhead: <span id="liveFmt" class="readout">--</span></p>
 
 <div id="timeline" class="timeline" hidden>
   <div class="track" id="track"></div>
   <div class="sel" id="sel"></div>
   <div class="playhead" id="playhead"></div>
-  <button type="button" class="handle" id="handleStart" aria-label="Selection start"></button>
-  <button type="button" class="handle" id="handleEnd" aria-label="Selection end"></button>
+  <button type="button" class="handle" id="handleStart" aria-label="Start">Start</button>
+  <button type="button" class="handle" id="handleEnd" aria-label="End">End</button>
 </div>
 
-<div class="row">
+<div class="row edge" id="startRow">
   <label>Start <input id="start" type="number" min="0" step="0.001" value="0"></label>
-  <button type="button" class="secondary" id="startBack" aria-label="Start back one frame">− frame</button>
-  <button type="button" class="secondary" id="startFwd" aria-label="Start forward one frame">+ frame</button>
-  <button type="button" class="secondary" id="setStart">Set start</button>
-  <span class="fmt" id="startFmt"></span>
+  <button type="button" class="secondary" id="startBack" aria-label="Start back one frame">−<span class="long"> frame</span></button>
+  <button type="button" class="secondary" id="startFwd" aria-label="Start forward one frame">+<span class="long"> frame</span></button>
+  <button type="button" class="secondary" id="setStart">Set<span class="long"> start</span></button>
+  <span class="fmt readout" id="startFmt"></span>
 </div>
-<div class="row">
+<div class="row edge" id="endRow">
   <label>End <input id="end" type="number" min="0" step="0.001" value="0"></label>
-  <button type="button" class="secondary" id="endBack" aria-label="End back one frame">− frame</button>
-  <button type="button" class="secondary" id="endFwd" aria-label="End forward one frame">+ frame</button>
-  <button type="button" class="secondary" id="setEnd">Set end</button>
-  <span class="fmt" id="endFmt"></span>
+  <button type="button" class="secondary" id="endBack" aria-label="End back one frame">−<span class="long"> frame</span></button>
+  <button type="button" class="secondary" id="endFwd" aria-label="End forward one frame">+<span class="long"> frame</span></button>
+  <button type="button" class="secondary" id="setEnd">Set<span class="long"> end</span></button>
+  <span class="fmt readout" id="endFmt"></span>
 </div>
 <label class="check"><input id="loop" type="checkbox"> Loop the selection</label>
 
@@ -202,15 +282,17 @@ pre {
   </div>
   <p id="sizeHint" class="hint"></p>
   <p id="plan"></p>
-  <div class="actions">
-    <button type="button" id="trimBtn" disabled>Trim and export</button>
-    <button type="button" class="secondary" id="cancelBtn" hidden>Cancel</button>
+  <div class="dock">
+    <div class="actions">
+      <button type="button" id="trimBtn" disabled>Trim and export</button>
+      <button type="button" class="secondary" id="cancelBtn" hidden>Cancel</button>
+    </div>
+    <a id="download" class="download" hidden href="" download="trimmed.mp4">Download</a>
   </div>
   <progress id="prog" max="1" value="0" hidden></progress>
   <p id="status" aria-live="polite"></p>
   <section id="result" hidden>
     <video id="outPreview" controls playsinline></video>
-    <p><a id="download" href="" download="trimmed.mp4">Download</a></p>
     <p id="resultNote"></p>
   </section>
 </section>
@@ -220,9 +302,35 @@ pre {
   <pre id="log"></pre>
 </details>
 <p id="engine" class="foot"></p>
-<p class="keys">Space plays and pauses. I and O set the start and end. Arrow keys step one frame, Shift plus arrows steps one second. [ and ] move the start. Comma and period move the end.</p>
+</div>
+<details class="shortcuts">
+  <summary>Shortcuts</summary>
+  <p class="keys">Space plays and pauses. I and O set the start and end. Arrow keys step one frame, Shift plus arrows steps one second. [ and ] move the start. Comma and period move the end.</p>
+</details>
 <script>
   if (location.protocol === 'file:') document.getElementById('fileBanner').hidden = false;
+  // Filled here so the menu exists even when the page is opened as a file
+  // and the module cannot start. Labels match DISCORD_PRESETS.
+  const sizeMenu = document.getElementById('size');
+  if (sizeMenu && sizeMenu.options.length === 0) {
+    const presets = [
+      ['quality', 'Best quality'],
+      ['10', '10 MB — older free cap'],
+      ['20', '20 MB — free'],
+      ['50', '50 MB — Nitro Basic / Boost 2'],
+      ['100', '100 MB — Boost 3'],
+      ['500', '500 MB — older Nitro'],
+      ['1024', '1 GB — Nitro'],
+      ['custom', 'Custom'],
+    ];
+    for (const [value, label] of presets) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      sizeMenu.append(option);
+    }
+    sizeMenu.value = '20';
+  }
 </script>
 <script type="module" src="app.js"></script>
 </body>

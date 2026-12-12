@@ -13,6 +13,8 @@ import {
   formatBytes,
   formatFps,
   formatClock,
+  formatPlainTime,
+  formatFrameNote,
   formatTimecode,
   clampSelection,
   sanitizeFilename,
@@ -20,6 +22,7 @@ import {
   looksLikeMp4,
   interpretProgress,
   encoderThreads,
+  encodePace,
   evenFloor,
   DISCORD_PRESETS,
   mediaFactsForNewFile,
@@ -210,6 +213,11 @@ test('filenames stay unicode and under Discord’s 100 character name cap', () =
 });
 
 test('timecode, clock, bytes, and fps formatting', () => {
+  assert.equal(formatPlainTime(5), '0:05.0');
+  assert.equal(formatPlainTime(0), '0:00.0');
+  assert.equal(formatPlainTime(65.04), '1:05.0');
+  assert.equal(formatPlainTime(3661.26), '1:01:01.3');
+  assert.equal(formatFrameNote(1.5, 30), 'frame 45');
   assert.equal(formatTimecode(1.5, 30), '00:00:00:01:500  (frame 45)');
   assert.equal(formatTimecode(-5, 30).startsWith('00:00:00:00:000'), true);
   assert.equal(formatClock(65.25), '1:05.250');
@@ -237,9 +245,21 @@ test('log summary prefers the error line', () => {
 
 test('thread count stays single unless the page is cross-origin isolated', () => {
   assert.equal(encoderThreads(false, 16), 1);
-  assert.equal(encoderThreads(true, 16), 8);
-  assert.equal(encoderThreads(true, 2), 2);
+  assert.equal(encoderThreads(true, 16), 4);
+  assert.equal(encoderThreads(true, 2), 1);
   assert.equal(encoderThreads(true, 0), 1);
+  const plan = planEncode({ duration: 1, width: 320, height: 240, fps: 30, hasAudio: false, maxBytes: null });
+  const many = buildArgs({ inputPath: 'in.mp4', start: 0, duration: 1, plan, threads: 4 });
+  const one = buildArgs({ inputPath: 'in.mp4', start: 0, duration: 1, plan, threads: 1 });
+  assert.ok(many.includes('sliced-threads=0'));
+  assert.equal(one.includes('sliced-threads=0'), false);
+});
+
+test('a stalled encode is warned, then retried', () => {
+  assert.equal(encodePace(0, 5000), 'ok');
+  assert.equal(encodePace(0, 12000), 'warn');
+  assert.equal(encodePace(0, 21999), 'warn');
+  assert.equal(encodePace(0, 22000), 'retry');
 });
 
 test('mp4 sniff and even rounding', () => {

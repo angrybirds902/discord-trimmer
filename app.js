@@ -9,13 +9,15 @@ import {
   formatBytes,
   formatFps,
   formatClock,
-  formatTimecode,
+  formatPlainTime,
+  formatFrameNote,
   clampSelection,
   sanitizeFilename,
   extOf,
   looksLikeMp4,
   interpretProgress,
   encoderThreads,
+  encodePace,
   orientedSize,
   mediaFactsForNewFile,
   canCopyIntoMemory,
@@ -33,6 +35,7 @@ const drop = $('drop');
 const fileInput = $('file');
 const preview = $('preview');
 const info = $('info');
+const editor = $('editor');
 const liveFmt = $('liveFmt');
 const timeline = $('timeline');
 const sel = $('sel');
@@ -88,6 +91,9 @@ let execCtrl = null;
 let logLines = [];
 let logTimer = 0;
 let loadToken = 0;
+let stallTimer = 0;
+let stallRetry = false;
+let progressSample = { ratio: -1, changedAt: 0 };
 
 function errText(err) {
   if (err == null) return 'unknown error';
@@ -293,11 +299,45 @@ function wireFFmpeg() {
   });
   ffmpeg.on('progress', (event) => {
     if (state.phase !== 'encode') return;
-    const ratio = interpretProgress(event, state.exportDuration);
-    prog.hidden = false;
-    prog.value = ratio;
-    setStatus(`Trimming… ${Math.round(ratio * 100)}%`);
+    noteEncodeProgress(interpretProgress(event, state.exportDuration));
   });
+}
+
+function noteEncodeProgress(ratio) {
+  prog.hidden = false;
+  prog.value = ratio;
+  if (ratio <= progressSample.ratio) return;
+  progressSample = { ratio, changedAt: Date.now() };
+  setStatus(`Trimming… ${Math.round(ratio * 100)}%`);
+}
+
+function stopProgressWatch() {
+  if (stallTimer) clearInterval(stallTimer);
+  stallTimer = 0;
+}
+
+function startProgressWatch() {
+  stopProgressWatch();
+  stallRetry = false;
+  progressSample = { ratio: -1, changedAt: Date.now() };
+  stallTimer = setInterval(() => {
+    if (state.phase !== 'encode' || state.cancel || stallRetry) return;
+    const verdict = encodePace(progressSample.changedAt, Date.now());
+    if (verdict === 'retry' && usingMt) {
+      stallRetry = true;
+      setStatus('The faster encoder is stuck. Switching to the regular one.');
+      try { execCtrl && execCtrl.abort(); } catch { /* already stopped */ }
+      return;
+    }
+    if (verdict === 'warn') {
+      const pct = Math.round(Math.max(0, progressSample.ratio) * 100);
+      setStatus(`Still working at ${pct}%. Cancel if this stays stuck.`);
+    }
+  }, 1000);
+}
+
+function engineNote(ready) {
+  return ready ? 'Ready to export.' : 'Export may take a little longer in this browser.';
 }
 
 async function boot(mt) {
@@ -310,7 +350,7 @@ async function boot(mt) {
   });
   if (state.cancel) throw new Error('cancelled');
   prog.hidden = true;
-  setStatus(mt ? 'Starting the multi-thread encoder…' : 'Starting the encoder…');
+  setStatus(mt ? 'Starting the faster encoder…' : 'Starting the encoder…');
   const opts = {
     classWorkerURL: built.classWorkerURL,
     coreURL: built.coreURL,
@@ -319,14 +359,12 @@ async function boot(mt) {
   if (built.workerURL) opts.workerURL = built.workerURL;
   await withTimeout(ffmpeg.load(opts), 180000, 'The encoder took too long to start.');
   usingMt = !!built.mt;
-  engineEl.textContent = built.mt
-    ? 'Multi-thread encoder is on.'
-    : 'Single-thread encoder. Run python3 serve.py and open that URL for a faster one.';
+  engineEl.textContent = engineNote(built.mt);
 }
 
 async function loadEncoder() {
   if (location.protocol === 'file:') {
-    throw new Error('Open this page over http. In this folder run python3 serve.py');
+    throw new Error('Open this page from a web address. A file opened from disk cannot export.');
   }
   if (ffmpeg && ffmpeg.loaded) return;
   if (loadPromise) return loadPromise;
@@ -339,7 +377,7 @@ async function loadEncoder() {
       await boot(wantMt);
     } catch (err) {
       if (state.cancel || !wantMt) throw err;
-      setStatus('Multi-thread encoder failed (' + errText(err) + '). Using the single-thread encoder.');
+      setStatus('The faster encoder did not start. Using the regular one.');
       try { ffmpeg && ffmpeg.terminate(); } catch { /* already stopped */ }
       await boot(false);
     }
@@ -478,13 +516,27 @@ function drawTimeline() {
   playhead.style.left = (play / dur) * 100 + '%';
 }
 
+function writeReadout(el, seconds) {
+  const time = document.createElement('span');
+  time.className = 'time';
+  time.textContent = formatPlainTime(seconds);
+  const frame = document.createElement('span');
+  frame.className = 'frame';
+  frame.textContent = formatFrameNote(seconds, state.fps);
+  el.replaceChildren(time, document.createTextNode(' '), frame);
+}
+
 function refresh() {
   const range = currentRange();
-  startFmt.textContent = formatTimecode(range.start, state.fps);
-  endFmt.textContent = formatTimecode(range.end, state.fps);
-  liveFmt.textContent = state.file
-    ? formatTimecode(preview.currentTime || 0, state.fps)
-    : '--';
+  if (state.file) {
+    writeReadout(startFmt, range.start);
+    writeReadout(endFmt, range.end);
+    writeReadout(liveFmt, preview.currentTime || 0);
+  } else {
+    startFmt.textContent = '';
+    endFmt.textContent = '';
+    liveFmt.textContent = '--';
+  }
   drawTimeline();
   const plan = updatePlan();
   if (!state.busy) {
@@ -547,6 +599,7 @@ function clearResult() {
   if (state.outputUrl) URL.revokeObjectURL(state.outputUrl);
   state.outputUrl = '';
   download.href = '';
+  download.hidden = true;
   download.textContent = 'Download';
   resultNote.textContent = '';
   delete resultNote.dataset.over;
@@ -563,6 +616,7 @@ async function useFile(file) {
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
   state.file = file;
   state.fileOk = false;
+  editor.hidden = false;
   const fresh = mediaFactsForNewFile();
   state.rotation = fresh.rotation;
   state.hasAudio = fresh.hasAudio;
@@ -644,6 +698,7 @@ function showResult(bytes, limitBytes, file) {
   outPreview.src = state.outputUrl;
   result.hidden = false;
   result.scrollIntoView({ block: 'nearest' });
+  download.hidden = false;
   download.href = state.outputUrl;
   download.download = sanitizeFilename(file.name);
   download.textContent = 'Download ' + download.download;
@@ -708,6 +763,7 @@ async function exportClip() {
       prog.hidden = false;
       prog.value = 0;
       setStatus(attempt === 1 ? 'Trimming…' : 'Still over the cap, encoding a smaller pass…');
+      startProgressWatch();
       try { await ffmpeg.deleteFile('output.mp4'); } catch { /* first run */ }
       const args = buildArgs({
         inputPath,
@@ -721,18 +777,27 @@ async function exportClip() {
       try {
         code = await ffmpeg.exec(args, -1, { signal: execCtrl.signal });
       } catch (err) {
-        if (state.cancel || errText(err) === 'cancelled') {
+        if (state.cancel) {
           setStatus('Cancelled.');
           return;
         }
+        const stalled = stallRetry;
+        stallRetry = false;
         if (usingMt && !mtFallbackUsed) {
           mtFallbackUsed = true;
-          setStatus('Multi-thread encoder crashed. Retrying with the single-thread encoder.');
+          stopProgressWatch();
+          setStatus(stalled
+            ? 'The faster encoder is stuck. Trying the regular one.'
+            : 'The faster encoder stopped. Trying the regular one.');
           try { ffmpeg.terminate(); } catch { /* already stopped */ }
           await boot(false);
           inputPath = await openInput(file);
           attempt -= 1;
           continue;
+        }
+        if (errText(err) === 'cancelled') {
+          setStatus('Cancelled.');
+          return;
         }
         throw err;
       }
@@ -768,6 +833,7 @@ async function exportClip() {
     if (state.cancel || errText(err) === 'cancelled') setStatus('Cancelled.');
     else setStatus('Export failed. ' + errText(err), 'bad');
   } finally {
+    stopProgressWatch();
     try { await cleanupInput(); } catch { /* worker may already be stopped */ }
     endWork();
   }
@@ -888,7 +954,7 @@ function bindKeys() {
   window.addEventListener('keydown', (event) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (typingTarget(event.target)) return;
-    if (event.target.closest && event.target.closest('button, a, input, select, textarea')) return;
+    if (event.target.closest && event.target.closest('button, a, input, select, textarea, summary')) return;
     const key = event.key;
     if (key === ' ') {
       if (preview.paused) preview.play().catch(() => {});
@@ -943,17 +1009,19 @@ function loadSettings() {
 }
 
 function bindUI() {
-  for (const preset of DISCORD_PRESETS) {
-    const option = document.createElement('option');
-    option.value = preset.id;
-    option.textContent = preset.label;
-    sizeSelect.append(option);
+  if (!sizeSelect.options.length) {
+    for (const preset of DISCORD_PRESETS) {
+      const option = document.createElement('option');
+      option.value = preset.id;
+      option.textContent = preset.label;
+      sizeSelect.append(option);
+    }
+    const custom = document.createElement('option');
+    custom.value = 'custom';
+    custom.textContent = 'Custom';
+    sizeSelect.append(custom);
+    sizeSelect.value = '20';
   }
-  const custom = document.createElement('option');
-  custom.value = 'custom';
-  custom.textContent = 'Custom';
-  sizeSelect.append(custom);
-  sizeSelect.value = '20';
   loadSettings();
 
   fileInput.addEventListener('change', () => {
@@ -980,7 +1048,7 @@ function bindUI() {
   });
 
   preview.addEventListener('timeupdate', () => {
-    liveFmt.textContent = formatTimecode(preview.currentTime || 0, state.fps);
+    if (state.file) writeReadout(liveFmt, preview.currentTime || 0);
     if (!preview.paused && loop.checked && state.duration) {
       const end = parseFloat(endIn.value) || 0;
       const start = parseFloat(startIn.value) || 0;
@@ -1008,11 +1076,9 @@ function bindUI() {
 }
 
 function main() {
-  if (location.protocol === 'file:') return;
-  engineEl.textContent = globalThis.crossOriginIsolated
-    ? 'This page can use the multi-thread encoder.'
-    : 'Single-thread encoder until you open the page from python3 serve.py.';
   bindUI();
+  if (location.protocol === 'file:') return;
+  engineEl.textContent = engineNote(globalThis.crossOriginIsolated);
 }
 
 main();

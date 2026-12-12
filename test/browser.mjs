@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { streamStillRotated } from '../encode-plan.js';
+import { DISCORD_PRESETS, streamStillRotated } from '../encode-plan.js';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const WWW = '/tmp/trim-www';
@@ -316,27 +316,113 @@ async function main() {
     const filePage = await connect(9333, 'file://' + path.join(ROOT, 'trim.html'));
     await sleep(300);
     const banner = await filePage.eval("document.getElementById('fileBanner').hidden ? '' : document.getElementById('fileBanner').textContent");
-    check('file protocol explains http', /python3 serve\.py/.test(banner), banner);
+    check('file page explains itself', /web address/.test(banner), banner);
+    const sizeLabels = JSON.parse(await filePage.eval("JSON.stringify([...document.getElementById('size').options].map((option) => option.textContent))"));
+    const expectedLabels = [...DISCORD_PRESETS.map((preset) => preset.label), 'Custom'];
+    check('size menu is filled from disk', sizeLabels.join('|') === expectedLabels.join('|'), sizeLabels.join('|'));
     filePage.ws.close();
 
     const page = await connect(9333, 'http://127.0.0.1:8891/trim.html');
-    await page.waitFor("document.getElementById('engine').textContent", (t) => /Single-thread/.test(t), 10000);
+    await page.waitFor("document.getElementById('engine').textContent", (t) => /longer/.test(t), 10000);
+
+    const desktop = { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false, screenWidth: 1280, screenHeight: 800 };
+    const phone = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true, screenWidth: 390, screenHeight: 844 };
+    await page.send('Emulation.setDeviceMetricsOverride', desktop);
+    const emptyDesktop = JSON.parse(await page.eval(`(() => {
+      const shown = (id) => getComputedStyle(document.getElementById(id)).display !== 'none';
+      return JSON.stringify({
+        editor: shown('editor'),
+        drop: shown('drop'),
+        choose: document.querySelector('#drop .empty .pick').textContent,
+        keys: getComputedStyle(document.querySelector('.keys')).display,
+      });
+    })()`));
+    check('empty state hides the editor', emptyDesktop.editor === false, JSON.stringify(emptyDesktop));
+    check('empty state shows choose', emptyDesktop.drop === true && /Choose a video/.test(emptyDesktop.choose), emptyDesktop.choose);
+    check('shortcuts stay visible on desktop', emptyDesktop.keys !== 'none', emptyDesktop.keys);
+    await page.shot('/opt/cursor/artifacts/ui-empty-desktop.png');
+    await page.send('Emulation.setDeviceMetricsOverride', phone);
+    const emptyPhoneKeys = await page.eval("JSON.stringify({ display: getComputedStyle(document.querySelector('.keys')).display, width: window.innerWidth })");
+    const emptyPhone = JSON.parse(emptyPhoneKeys);
+    check('shortcuts stay tucked away on phone', emptyPhone.display === 'none', emptyPhoneKeys);
+    await page.shot('/opt/cursor/artifacts/ui-empty-phone.png');
+    await page.send('Emulation.clearDeviceMetricsOverride');
 
     let loaded = await loadFile(page, path.join(FIX, 'sample.mp4'));
     let meta = JSON.parse(loaded);
     check('sample fps', /30 fps/.test(meta.info), meta.info);
     check('sample audio label', /mono|stereo|audio/.test(meta.info), meta.info);
     const playhead = await page.eval("document.getElementById('liveFmt').textContent");
-    check('playhead shows the current frame', /frame/.test(playhead), playhead);
+    check('playhead shows a plain time and the frame', /0:00\.0/.test(playhead) && /frame/.test(playhead), playhead);
     const customDisplay = await page.eval("getComputedStyle(document.getElementById('customWrap')).display");
     check('custom size field stays hidden', customDisplay === 'none', customDisplay);
-    check('single thread before isolate', /Single-thread/.test(meta.engine), meta.engine);
-    await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
-    await page.shot('/opt/cursor/artifacts/trim-desktop.png');
-    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
-    const overflow = await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1');
-    check('mobile does not overflow', overflow === true, 'scrollWidth vs client');
-    await page.shot('/opt/cursor/artifacts/trim-mobile.png');
+    check('plain words for the slower encoder', /longer/.test(meta.engine) && !/thread/i.test(meta.engine), meta.engine);
+    const labels = await page.eval(`JSON.stringify({
+      start: document.getElementById('handleStart').textContent,
+      end: document.getElementById('handleEnd').textContent,
+      editor: document.getElementById('editor').hidden,
+    })`);
+    const handleLabels = JSON.parse(labels);
+    check('editor opens after a video', handleLabels.editor === false);
+    check('handles are labeled', handleLabels.start === 'Start' && handleLabels.end === 'End', labels);
+    await page.send('Emulation.setDeviceMetricsOverride', desktop);
+    await page.shot('/opt/cursor/artifacts/ui-loaded-desktop.png');
+    await page.send('Emulation.setDeviceMetricsOverride', phone);
+    const phoneLayout = JSON.parse(await page.eval(`(() => {
+      const rowTop = (id, buttonId) => {
+        const row = document.getElementById(id);
+        const label = row.querySelector('label').getBoundingClientRect().top;
+        const button = document.getElementById(buttonId).getBoundingClientRect().top;
+        return Math.abs(label - button);
+      };
+      const info = document.getElementById('info');
+      const trim = document.getElementById('trimBtn').getBoundingClientRect();
+      const actions = document.querySelector('.actions').getBoundingClientRect();
+      const choose = getComputedStyle(document.querySelector('.change .pick')).backgroundColor;
+      const trimBg = getComputedStyle(document.getElementById('trimBtn')).backgroundColor;
+      return JSON.stringify({
+        start: rowTop('startRow', 'setStart'),
+        end: rowTop('endRow', 'setEnd'),
+        infoOneLine: info.scrollHeight <= info.clientHeight + 2,
+        fullWidth: trim.width >= actions.width - 2,
+        different: choose !== trimBg,
+        keys: getComputedStyle(document.querySelector('.keys')).display,
+        overflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+        width: window.innerWidth,
+        handle: document.getElementById('handleStart').getBoundingClientRect().height,
+        dock: getComputedStyle(document.querySelector('.dock')).position,
+        trimReach: window.innerHeight - document.getElementById('trimBtn').getBoundingClientRect().bottom,
+      });
+    })()`));
+    check('mobile does not overflow', phoneLayout.overflow === true, 'scrollWidth vs client');
+    check('start stays on one row', phoneLayout.start < 8, String(phoneLayout.start));
+    check('end stays on one row', phoneLayout.end < 8, String(phoneLayout.end));
+    check('file details stay on one line', phoneLayout.infoOneLine === true);
+    check('export is full width on phone', phoneLayout.fullWidth === true);
+    check('export is stronger than choose another video', phoneLayout.different === true, JSON.stringify(phoneLayout));
+    check('shortcuts stay tucked away on a loaded phone', phoneLayout.keys === 'none', phoneLayout.keys);
+    check('handles are finger sized', phoneLayout.handle >= 44, String(phoneLayout.handle));
+    check('export stays on screen', phoneLayout.dock === 'fixed' && phoneLayout.trimReach >= -2 && phoneLayout.trimReach < 80, JSON.stringify(phoneLayout));
+    await page.eval("document.querySelector('.shortcuts').open = true");
+    const openedKeys = await page.eval("getComputedStyle(document.querySelector('.keys')).display");
+    check('shortcuts toggle reveals the keys', openedKeys !== 'none', openedKeys);
+    await page.eval("document.querySelector('.shortcuts').open = false");
+    await page.shot('/opt/cursor/artifacts/ui-loaded-phone.png');
+    const landscape = { width: 844, height: 390, deviceScaleFactor: 2, mobile: true, screenWidth: 844, screenHeight: 390 };
+    await page.send('Emulation.setDeviceMetricsOverride', landscape);
+    const land = JSON.parse(await page.eval(`(() => JSON.stringify({
+      overflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+      handle: document.getElementById('handleStart').getBoundingClientRect().height,
+      dock: getComputedStyle(document.querySelector('.dock')).position,
+      keys: getComputedStyle(document.querySelector('.keys')).display,
+      width: window.innerWidth,
+      height: window.innerHeight,
+    }))()`));
+    check('landscape does not overflow', land.overflow === true, JSON.stringify(land));
+    check('landscape handles are finger sized', land.handle >= 44, String(land.handle));
+    check('landscape export stays on screen', land.dock === 'fixed', land.dock);
+    check('landscape shortcuts stay tucked away', land.keys === 'none', land.keys);
+    await page.shot('/opt/cursor/artifacts/ui-phone-landscape.png');
     await page.send('Emulation.clearDeviceMetricsOverride');
 
     const disabled = await page.eval(`(() => {
@@ -347,6 +433,7 @@ async function main() {
     })()`);
     check('end before start disables export', disabled === true);
 
+    await page.send('Emulation.setDeviceMetricsOverride', desktop);
     let status = await exportRange(page, { start: 0.25, end: 1.25, size: 'quality' });
     check('sample export finishes', status.startsWith('Done'), status + '\n' + page.logs.slice(-8).join('\n'));
     if (status.startsWith('Done')) {
@@ -369,9 +456,20 @@ async function main() {
         v.onerror = () => resolve('error');
       })`, true);
       check('result plays', /^\d+x\d+$/.test(played) && !played.startsWith('0'), played);
-      await page.shot('/opt/cursor/artifacts/trim-result.png');
+      const downloadLook = JSON.parse(await page.eval(`(() => {
+        const link = document.getElementById('download');
+        const style = getComputedStyle(link);
+        return JSON.stringify({ tag: link.tagName, bg: style.backgroundColor, deco: style.textDecorationLine, text: link.textContent });
+      })()`));
+      check('download is a button', downloadLook.tag === 'A' && downloadLook.bg === 'rgb(88, 101, 242)' && downloadLook.deco === 'none' && /Download/.test(downloadLook.text), JSON.stringify(downloadLook));
+      await page.send('Emulation.setDeviceMetricsOverride', desktop);
+      await page.shot('/opt/cursor/artifacts/ui-export-desktop.png');
+      await page.send('Emulation.setDeviceMetricsOverride', phone);
+      await page.shot('/opt/cursor/artifacts/ui-export-phone.png');
+      await page.send('Emulation.clearDeviceMetricsOverride');
     }
 
+    await page.send('Emulation.setDeviceMetricsOverride', phone);
     loaded = await loadFile(page, path.join(FIX, 'odd.mp4'));
     meta = JSON.parse(loaded);
     check('odd fps 24', /24 fps/.test(meta.info), meta.info);
@@ -386,7 +484,9 @@ async function main() {
       const audio = info.streams.find((s) => s.codec_type === 'audio');
       check('odd becomes 320x240 yuv420p', video && video.width === 320 && video.height === 240 && video.pix_fmt === 'yuv420p', JSON.stringify(video && { w: video.width, h: video.height, p: video.pix_fmt }));
       check('odd has no audio', !audio);
+      await page.shot('/opt/cursor/artifacts/ui-trim-phone.png');
     }
+    await page.send('Emulation.clearDeviceMetricsOverride');
 
     const srcInfo = await probe(path.join(FIX, 'rot.mp4'));
     const srcVideo = srcInfo.streams.find((s) => s.codec_type === 'video');
@@ -395,7 +495,7 @@ async function main() {
     loaded = await loadFile(page, path.join(FIX, 'rot.mp4'));
     meta = JSON.parse(loaded);
     check('rotated preview is portrait', /240×320|240x320/.test(meta.info), meta.info);
-    await page.shot('/opt/cursor/artifacts/trim-rotated-source.png');
+    await page.shot('/opt/cursor/artifacts/ui-rotated-source.png');
     status = await exportRange(page, { start: 0, end: 1, size: 'quality' });
     check('rotated export', status.startsWith('Done'), status);
     if (status.startsWith('Done')) {
@@ -422,7 +522,7 @@ async function main() {
         v.onerror = () => resolve('error');
       })`, true);
       check('rotated playback stays portrait', played === '240x320', played);
-      await page.shot('/opt/cursor/artifacts/trim-rotated.png');
+      await page.shot('/opt/cursor/artifacts/ui-rotated-export.png');
     }
 
     loaded = await loadFile(page, path.join(FIX, 'ntsc.mp4'));
@@ -557,7 +657,7 @@ async function main() {
     check('serve.py is isolated', isolated === 'true', isolated);
     loaded = await loadFile(mt, path.join(FIX, 'sample.mp4'));
     meta = JSON.parse(loaded);
-    check('multi-thread encoder', /Multi-thread/.test(meta.engine), meta.engine);
+    check('multi-thread encoder', /Ready to export/.test(meta.engine) && !/thread/i.test(meta.engine), meta.engine);
     status = await exportRange(mt, { start: 0, end: 0.5, size: 'quality' });
     check('multi-thread export', status.startsWith('Done'), status + '\n' + mt.logs.slice(-10).join('\n'));
     mt.ws.close();
